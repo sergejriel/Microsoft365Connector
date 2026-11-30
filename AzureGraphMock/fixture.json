@@ -1,0 +1,30 @@
+{
+    "profile": "old",
+    "accountEnabled": true,
+    "graphUnavailable": false,
+    "localUsername": "max.mustermann",
+    "identity": {
+        "id": "35070000-0000-4000-8000-000000000001",
+        "mail": "max.mustermann@example.com",
+        "displayName": "Max Mustermann",
+        "givenName": "Max",
+        "surname": "Mustermann"
+    },
+    "profiles": {
+        "old": {
+            "userPrincipalName": "max.mustermann@example.com",
+            "groups": [{"id": "35070000-0000-4000-8000-000000000101", "displayName": "Mock Alt"}]
+        },
+        "new": {
+            "userPrincipalName": "max.mustermann-renamed@example.com",
+            "groups": [{"id": "35070000-0000-4000-8000-000000000102", "displayName": "Mock Neu"}]
+        }
+    },
+    "otherUser": {
+        "id": "35070000-0000-4000-8000-000000000002",
+        "userPrincipalName": "other.user@example.test",
+        "mail": "other.user@example.test",
+        "displayName": "Anderes Testkonto",
+        "accountEnabled": true
+    }
+}
