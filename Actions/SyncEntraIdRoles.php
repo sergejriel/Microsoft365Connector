@@ -71,7 +71,16 @@ class SyncEntraIdRoles extends AbstractAction
         // taken from a different authenticator the user might have used more recently.
         $userAuthByUserUid = $this->getUserAuthenticatorDataByUserUid($usersData->getUidColumn()->getValues());
         
+        // The saved Azure user id (`oid`) only matches the Graph `users.id` if the authenticator is bound
+        // to a fixed tenant. Otherwise, it might be the id from the home tenant of a guest user.
+        $useAzureUserId = $authenticator->hasFixedTenant();
+        
         $logbook = $this->getLogBook($task);
+        if ($useAzureUserId) {
+            $logbook->addLine('Users with a saved Azure user id are searched by this id only. Users without it are searched as described below.');
+        } else {
+            $logbook->addLine('The authenticator has no fixed tenant, so saved Azure user ids are ignored.');
+        }
         $logbook->addLine('Using Azure Authenticator to search for each user by their Authenticator username.' 
             . ($useUserMailAsFallback ? ' If the username is missing or not found, using their in PowerUI saved email address as fallback.' : '') 
             . ' Then, sync roles' . ($trySyncUserMail ? ' and email (if the sync_mail_flag at the user authenticator is set to true' : '') . ' based on Azure groups or disable them if no active Azure user is found.');
@@ -125,28 +134,37 @@ class SyncEntraIdRoles extends AbstractAction
             }
             $userAzureAuthUsername = $userAuthRow['AUTHENTICATOR_USERNAME'];
             $userAzureAuthSyncMailFlag = $userAuthRow['SYNC_MAIL_FLAG'];
+            $savedAzureUserId = $useAzureUserId && ! empty($userAuthRow['AUTHENTICATOR_USER_ID']) ? $userAuthRow['AUTHENTICATOR_USER_ID'] : null;
 
             // If no Authenticator Username (called userPrincipalName in Azure) is given and mail fallback is disabled,
-            // we have no way to find the user in Azure.
+            // we have no way to find the user in Azure - unless we have a saved Azure user id.
             // With mail fallback enabled, at least one mail address is needed or the sync will be skipped.
-            if (empty($userAzureAuthUsername) && (! $useUserMailAsFallback || empty($userMails))) {
-                $logbook->continueLine(($useUserMailAsFallback ? 'no Auth. Username or Email address' : 'no Auth. Username') . ' | | skipping |');
+            if ($savedAzureUserId === null && empty($userAzureAuthUsername) && (! $useUserMailAsFallback || empty($userMails))) {
+                $logbook->continueLine(($useUserMailAsFallback ? 'no Auth. Username, UUID or Email address' : 'no Auth. Username') . ' | | skipping |');
                 continue;
             }
 
-            // Auth. Username / PowerUI Email
-            $userLookupValue = !empty($userAzureAuthUsername) ? '`' . $userAzureAuthUsername . '`' : '';
-            $userLookupValue .= (($useUserMailAsFallback || $trySyncUserMail) && !empty($userMails)) ? ' / `' . implode(', ', $userMails) . '`' : '';
+            // Auth. Username / PowerUI Email (or the saved Azure user id)
+            if ($savedAzureUserId !== null) {
+                $userLookupValue = 'ID `' . $savedAzureUserId . '`' . (! empty($userAzureAuthUsername) ? ' (`' . $userAzureAuthUsername . '`)' : '');
+            } else {
+                $userLookupValue = !empty($userAzureAuthUsername) ? '`' . $userAzureAuthUsername . '`' : '';
+                $userLookupValue .= (($useUserMailAsFallback || $trySyncUserMail) && !empty($userMails)) ? ' / `' . implode(', ', $userMails) . '`' : '';
+            }
             $logbook->continueLine($userLookupValue . ' |');
 
             // First, we need to find the user in Azure Graph.
-            // We will search for the user by their Authenticator Username (userPrincipalName) in Graph.
-            if (! empty($userAzureAuthUsername)) {
+            // With a saved Azure user id, we search by this id ONLY. A user found by name or mail
+            // could be a different person, who got the old name later.
+            if ($savedAzureUserId !== null) {
+                $this->readActiveAzureUserDataByFilterCondition($azureUserSheet, 'id', $savedAzureUserId, false);
+            } elseif (! empty($userAzureAuthUsername)) {
+                // Otherwise, we search by the Authenticator Username (userPrincipalName).
                 $this->readActiveAzureUserDataByFilterCondition($azureUserSheet,'userPrincipalName', $userAzureAuthUsername, false);
             }
             
             // If nothing is found, we try again with the user email (if $useUserMailAsFallback set to true).
-            if ($useUserMailAsFallback && ($azureUserSheet->countRows() <= 0) && !empty($userMails)) {
+            if ($savedAzureUserId === null && $useUserMailAsFallback && ($azureUserSheet->countRows() <= 0) && !empty($userMails)) {
                 // Trying again with the mail:
                 $this->readActiveAzureUserDataByFilterCondition($azureUserSheet,'mail', $userMails, true);
 
@@ -244,7 +262,11 @@ class SyncEntraIdRoles extends AbstractAction
 
     /**
      * Reads USER_AUTHENTICATOR entries for the given users, filtered to the authenticator of this action,
-     * and returns them indexed by the USER uid, keeping only the most recently used entry per user.
+     * and returns one entry per USER uid.
+     * 
+     * A user can have more than one entry for the same authenticator - e.g. for two different
+     * Azure accounts. The most recently used entry always wins - even if other entries have a
+     * (different) Azure user id. This is the account, the user actually logs in with.
      *
      * @param string[] $userUids
      * @return array<string, array<string, mixed>>
@@ -254,6 +276,7 @@ class SyncEntraIdRoles extends AbstractAction
         $userAuthSheet = DataSheetFactory::createFromObjectIdOrAlias($this->getWorkbench(), 'exface.Core.USER_AUTHENTICATOR');
         $userAuthSheet->getColumns()->addFromExpression('USER');
         $userAuthSheet->getColumns()->addFromExpression('AUTHENTICATOR_USERNAME');
+        $userAuthSheet->getColumns()->addFromExpression('AUTHENTICATOR_USER_ID');
         $userAuthSheet->getColumns()->addFromExpression('SYNC_MAIL_FLAG');
         $userAuthSheet->getColumns()->addFromExpression('LAST_AUTHENTICATED_ON');
         $userAuthSheet->getFilters()->addConditionFromValueArray('USER', $userUids);
@@ -262,10 +285,10 @@ class SyncEntraIdRoles extends AbstractAction
         
         $userAuthByUserUid = [];
         foreach ($userAuthSheet->getRows() as $authRow) {
-            $userUid = $authRow['USER'];
-            $existingRow = $userAuthByUserUid[$userUid] ?? null;
-            if ($existingRow === null || $authRow['LAST_AUTHENTICATED_ON'] > $existingRow['LAST_AUTHENTICATED_ON']) {
-                $userAuthByUserUid[$userUid] = $authRow;
+            // Keep only the most recently used entry of each user
+            $selected = $userAuthByUserUid[$authRow['USER']] ?? null;
+            if ($selected === null || $authRow['LAST_AUTHENTICATED_ON'] > $selected['LAST_AUTHENTICATED_ON']) {
+                $userAuthByUserUid[$authRow['USER']] = $authRow;
             }
         }
         return $userAuthByUserUid;

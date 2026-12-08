@@ -136,6 +136,24 @@ class MicrosoftOAuth2Authenticator extends OAuth2Authenticator
     private $syncRolesWithTokenClaims = false;
     
     /**
+     * Returns TRUE if this authenticator is bound to one specific Entra tenant.
+     * 
+     * Only then the saved user id (`oid` claim) is the object id of the user in that tenant and
+     * can be used to find the user in Microsoft Graph (`users.id`). Without a fixed tenant (e.g.
+     * `common` or `organizations`), a guest user may get the id of his home tenant instead.
+     * 
+     * @return bool
+     */
+    public function hasFixedTenant() : bool
+    {
+        $tenant = $this->getTenant();
+        if ($tenant === null || $tenant === '') {
+            return false;
+        }
+        return ! in_array(strtolower($tenant), ['common', 'organizations', 'consumers'], true);
+    }
+    
+    /**
      *
      * {@inheritdoc}
      * @see OAuth2Authenticator::getNameDefault()
