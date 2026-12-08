@@ -161,7 +161,11 @@ final class MockServer
     }
 
     /**
-     * Reads the current profile on each request so the UPN and groups can change without a restart.
+     * Reads the current profile on each request so the UPN, groups and user ID can change without a restart.
+     *
+     * A profile may contain an `identity` object. Its values replace the values of the global
+     * `identity` (e.g. a different `id` to simulate another Entra account). The merged result
+     * is available as `activeIdentity`.
      *
      * @return array<string,mixed>
      */
@@ -176,6 +180,14 @@ final class MockServer
             throw new RuntimeException('Invalid fixture profile or flags.');
         }
         $fixture['activeProfile'] = $fixture['profiles'][$profile];
+        $override = $fixture['activeProfile']['identity'] ?? [];
+        if (!is_array($override) || array_filter($override, static fn ($value): bool => !is_string($value)) !== []) {
+            throw new RuntimeException('Profile identity must be an object with string values.');
+        }
+        $fixture['activeIdentity'] = array_merge($fixture['identity'], $override);
+        if (!is_string($fixture['activeIdentity']['id'] ?? null) || $fixture['activeIdentity']['id'] === '') {
+            throw new RuntimeException('Fixture identity needs an id.');
+        }
         return $fixture;
     }
 
@@ -187,7 +199,7 @@ final class MockServer
         $key = $this->getSigningKey();
         $header = ['alg' => 'RS256', 'typ' => 'JWT', 'kid' => $this->buildPublicKey($key)['kid']];
         $now = time();
-        $identity = $fixture['identity'];
+        $identity = $fixture['activeIdentity'];
         $claims = [
             'iss' => $this->getIssuer(),
             'aud' => self::CLIENT_ID,
@@ -282,14 +294,14 @@ final class MockServer
         }
         if (preg_match('~\A/v1\.0/users(?:/(\$count))?/?\z~', $path, $users)) {
             $rows = [
-                $fixture['identity'] + [
+                $fixture['activeIdentity'] + [
                     'userPrincipalName' => $fixture['activeProfile']['userPrincipalName'],
                     'accountEnabled' => $fixture['accountEnabled'],
                 ],
                 $fixture['otherUser'],
             ];
         } elseif (preg_match('~\A/v1\.0/users/([0-9a-f-]+)/memberOf(?:/(\$count))?/?\z~i', $path, $groups)) {
-            if (strcasecmp($groups[1], $fixture['identity']['id']) === 0) {
+            if (strcasecmp($groups[1], $fixture['activeIdentity']['id']) === 0) {
                 $rows = $fixture['activeProfile']['groups'];
             } elseif (strcasecmp($groups[1], $fixture['otherUser']['id']) === 0) {
                 $rows = [];

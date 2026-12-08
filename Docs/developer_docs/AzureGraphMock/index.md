@@ -71,6 +71,8 @@ You should now be signed in as the existing `max.mustermann` account. In the adm
 
 The `new` profile keeps the same external user ID but sends `max.mustermann-renamed@example.com` as the sign-in name. With a username-only mapping, sign-in fails because the stored name no longer matches. If your installation supports lookup by external ID and the ID is already mapped, the same user should still be found.
 
+A profile may also contain an `identity` object. Its values (e.g. `id` or `mail`) replace the global `identity` for this profile, so one fixture can simulate several Entra accounts. The ID token, the `/users` list and `memberOf` all use the merged identity. The [Devman-3507 profile tests](ManualTest_profiles.md) use this.
+
 ## Check the mock without changing PowerUI
 
 For these checks, only WAMP PHP and the mock need to run; Apache and PowerUI can stay stopped. The default callback is sufficient because these requests do not use it. Always access the mock through `127.0.0.1:8765`, even if PowerUI uses `localhost`.
@@ -115,7 +117,7 @@ Run `SyncEntraIdRoles` for **Max only**, with profile `"old"` and the following 
 }
 ```
 
-In `graph.ndjson`, check how the action looks up the active user and then requests Max's groups. A username-based sync filters by `userPrincipalName` and `accountEnabled`. For PowerUI to assign a role, map a local test role to the external group ID of `Mock Alt` for the mock authenticator. Keep the existing OData4 query builder so that the test exercises the same filter generation as the real sync.
+In `graph.ndjson`, check how the action looks up the active user and then requests Max's groups. A username-based sync filters by `userPrincipalName` and `accountEnabled`. If the mapping has a saved `AUTHENTICATOR_USER_ID` and the authenticator uses a fixed tenant, the sync filters by `id` instead. Until the `id` attribute has `filter_remote` in the model, this filter is applied in memory and `graph.ndjson` shows `"filter":null` (see Devman-3507 `Status.md`). For PowerUI to assign a role, map a local test role to the external group ID of `Mock Alt` for the mock authenticator. Keep the existing OData4 query builder so that the test exercises the same filter generation as the real sync.
 
 The mock handles `eq`, `in`, `and`, `or`, parentheses, string and Boolean literals, and basic paging and counts. Unsupported filters return HTTP `400` rather than silently matching nothing. `$select` is accepted without projecting the response. The mock does not provide `$metadata`, `/v1.0/me/memberOf`, `@odata.nextLink`, or an app-only `client_credentials` flow.
 
