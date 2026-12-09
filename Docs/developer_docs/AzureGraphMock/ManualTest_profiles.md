@@ -4,10 +4,10 @@ These tests check the user lookup by external ID with different username combina
 
 ## Prepare
 
-1. Start the mock and configure the authenticator `AZURE_AD_LOCAL_MOCK` with `"create_new_users": false` as described in the [AzureGraphMock guide](index.md).
+1. Enable the local mock facade and configure the authenticator `AZURE_AD_LOCAL_MOCK` with `"create_new_users": false` as described in the [AzureGraphMock guide](index.md).
 2. Make sure the user `max.mustermann` exists and has a mapping for `AZURE_AD_LOCAL_MOCK` (see [Map the mock identity to the existing user](index.md#3-map-the-mock-identity-to-the-existing-user)). Then sign in once with profile `"old"`. This stores the external ID `35070000-0000-4000-8000-000000000001` in the mapping. Check that the mapping's `AUTHENTICATOR_USER_ID` is filled before you continue.
 3. Run [ManualTest_profiles.mysql.sql](ManualTest_profiles.mysql.sql) on the local MySQL database. It adds 4 extra mappings to `max.mustermann` and creates 3 separate test users. It can be run again at any time to reset the test data. Max himself and his own mapping with the ID `...0001` are never deleted.
-4. To switch a profile, edit `"profile"` in the **copied** `fixture.json` in the runtime directory shown by the mock window. The mock reads it on every request. Changes to the repository file only take effect after a restart of the mock.
+4. To switch a profile, edit `"profile"` in `fixture.json` in the configured private runtime directory. The mock reads it on every request. The file under `vendor` is only the template.
 5. Sign in from a fresh private browser window for every test.
 
 The separate test users have no roles. A successful sign-in may therefore show an almost empty start page. This is fine: the test is about which user and mapping are used.

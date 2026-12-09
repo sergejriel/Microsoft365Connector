@@ -6,27 +6,32 @@ The sign-in example uses the bundled test identity **Max Mustermann** and an exi
 
 ## Sign in as Max Mustermann
 
-### 1. Start WAMP and the mock
+### 1. Install and enable the local facade
 
 Start WAMP and open your local PowerUI test installation. Sign in with your usual local admin account and keep that browser window open. Use a separate test installation and test database, not a shared or production environment.
 
-In Windows Explorer, open `vendor\axenox\Microsoft365Connector\AzureGraphMock` under your PowerUI installation and double-click **`Start-AzureGraphMock.bat`**. You do not need to open PowerShell yourself.
+From the PowerUI installation root, run `.\vendor\bin\action.bat axenox.PackageManager:InstallApp axenox.Microsoft365Connector`. This registers `api/azuregraphmock` and installs a PowerUI policy that permits anonymous requests to this facade only. No separate PHP server or launcher is needed. The mock remains disabled until explicitly enabled.
 
-At the callback prompt, append `api/oauth2client` to your PowerUI base URL. For example, if PowerUI is at `http://localhost/exface/exface/`, enter the following URL instead of the launcher's default:
+Bind the local development site to loopback and access it directly, not through a reverse proxy or tunnel. Set the first `SERVER.BASE_URLS` entry in the installation's `config\System.config.json` to the exact local PowerUI base URL, including its port and install path. Set `DEBUG.SHOW_REQUEST_DUMP` to `false` there to keep OAuth request details out of Workbench request dumps. Do not enable tracing or configure Apache to log query strings for the mock or OAuth callback.
 
-```text
-http://localhost/exface/exface/api/oauth2client
+Create a dedicated local directory outside all web roots and Apache aliases. For example, use a subdirectory under `%LOCALAPPDATA%\AzureGraphMock` for this installation. Set its Windows ACL before use: allow only the test administrator, the Apache/PHP service identity, and required OS administrators. On Unix, use an owner-only directory (`0700`) owned by the PHP service account. Use a local filesystem, not a shared drive.
+
+Set these options in the installation's `config\axenox.Microsoft365Connector.config.json` (not in `vendor`). Substitute the actual absolute path; environment variables in the value are not expanded.
+
+```json
+{
+  "AZURE_GRAPH_MOCK.ENABLED": true,
+  "AZURE_GRAPH_MOCK.RUNTIME_PATH_ABSOLUTE": "C:\\private\\AzureGraphMock\\dev"
+}
 ```
 
-The callback is where the mock sends your browser back after issuing a one-time sign-in code. `api/oauth2client` is the route defined by PowerUI's existing `OAuth2ClientFacade`; it is not a route on the mock. PowerUI receives the code there and exchanges it with the mock for an ID token. If your installation uses a different base URL, append `api/oauth2client` to that URL and use the exact same host, scheme, port, and installation path when opening PowerUI. The launcher accepts `localhost` and `127.0.0.1` for the callback.
+For `http://localhost/exface/exface/`, the mock is at `http://localhost/exface/exface/api/azuregraphmock/` and its only callback is `http://localhost/exface/exface/api/oauth2client`. Use the same scheme, host, port, and installation path for the browser and connectors, and make sure Apache can handle concurrent local requests: PowerUI calls discovery, token and JWKS endpoints on its own site.
 
-Keep the mock window open and copy the value labeled **Local test secret**. On the first launch, the starter generates the secret and saves it in `%LOCALAPPDATA%\AzureGraphMock\client-secret.txt`. It displays and reuses the same value on future launches under your Windows account. Enter it in PowerUI once; you do not need to update the configuration after each restart. If you previously used the launcher that generated a new secret every time, replace the old `client_secret` once with the newly displayed value.
-
-The window also shows the temporary directory containing the copied `fixture.json`. Keep its `profile` set to `"old"` for the first login. The fixture, signing key, and logs remain temporary and are stored separately from the secret.
+Open the mock's `/jwks` URL. The first accepted request initializes the private runtime files. Read `client-secret.txt` from the configured directory, not from an old launcher. Keep `profile` set to `"old"` in the runtime copy of `fixture.json` for the first login. When migrating, copy only custom fixtures into the new directory, not old secrets, keys or codes.
 
 ### 2. Add the mock authenticator to PowerUI
 
-Back up `Config\System.config.json` from your PowerUI installation directory to a protected location outside the web root. Then add the following object to the `SECURITY.AUTHENTICATORS` list in that **installation-local** file. Replace the placeholder with the **Local test secret** from the running mock. Do not use real Microsoft credentials. The example uses the mock's fixed, synthetic tenant and client IDs; leave those values as shown.
+Back up `config\System.config.json` from your PowerUI installation directory to a protected location outside the web root. Then add the following object to the `SECURITY.AUTHENTICATORS` list in that **installation-local** file. Replace the placeholder with the generated mock secret. Do not use real Microsoft credentials. The example uses the mock's fixed, synthetic tenant and client IDs; leave those values as shown.
 
 **Keep the existing list entries, especially the password authenticator.** If the list does not exist in your local file, copy the existing default list from `vendor\exface\core\Config\System.config.json` into your local file first. The local list replaces the default list rather than adding to it. Do not edit the file under `vendor`.
 
@@ -37,7 +42,7 @@ Back up `Config\System.config.json` from your PowerUI installation directory to 
   "name": "Microsoft 365 (local mock)",
   "tenant": "35070000-0000-4000-8000-000000000010",
   "client_id": "35070000-0000-4000-8000-000000000020",
-  "client_secret": "<Local test secret from the mock window>",
+  "client_secret": "<mock secret from client-secret.txt>",
   "create_new_users": false
 }
 ```
@@ -64,7 +69,7 @@ You should now be signed in as the existing `max.mustermann` account. In the adm
 
 #### Optional: Check what happens when the external sign-in name changes
 
-1. In the running mock window, copy the folder path shown after **`Fixture and logs:`**. It ends in `\runtime`. Paste it into the Windows Explorer address bar and open `fixture.json` there. Edit this temporary copy, **not** the original under `vendor`.
+1. Open `fixture.json` in the configured private runtime directory, not the original under `vendor`.
 2. Near the top of the file, change `"profile": "old",` to `"profile": "new",` and save. Leave the `profiles` section alone. The change takes effect without restarting the mock.
 3. Keep the PowerUI mapping unchanged: **Authenticator username** stays `max.mustermann@example.com`. Close all private browser windows, open a new one, and try **Sign in with Microsoft 365** again.
 4. After the test, change `"profile": "new",` back to `"profile": "old",` in the same file and save.
@@ -75,24 +80,25 @@ A profile may also contain an `identity` object. Its values (e.g. `id` or `mail`
 
 ## Check the mock without changing PowerUI
 
-For these checks, only WAMP PHP and the mock need to run; Apache and PowerUI can stay stopped. The default callback is sufficient because these requests do not use it. Always access the mock through `127.0.0.1:8765`, even if PowerUI uses `localhost`.
+For these checks, Apache and PowerUI must be running, but no PowerUI login or mock authenticator is needed. The examples assume the local installation URL above.
 
 | URL | Expected result |
 |---|---|
-| <http://127.0.0.1:8765/35070000-0000-4000-8000-000000000010/v2.0/.well-known/openid-configuration> | A discovery document with `issuer`, `authorization_endpoint`, `token_endpoint`, and `jwks_uri`, all pointing to the local mock. |
-| <http://127.0.0.1:8765/jwks> | A public RSA key (`kty: RSA`, `alg: RS256`). |
-| <http://127.0.0.1:8765/v1.0/users> | A `value` array containing Max Mustermann and another test account. |
-| <http://127.0.0.1:8765/v1.0/users/35070000-0000-4000-8000-000000000001/memberOf/> | The group `Mock Alt` for Max. |
+| `/{tenant}/v2.0/.well-known/openid-configuration` | Discovery with local issuer and endpoint URLs. Use tenant `35070000-0000-4000-8000-000000000010`. |
+| `/jwks` | A public RSA key (`kty: RSA`, `alg: RS256`). |
+| `/v1.0/users` | A `value` array containing Max Mustermann and another test account. |
+| `/v1.0/users/35070000-0000-4000-8000-000000000001/memberOf/` | The group `Mock Alt` for Max. |
+| `/v1.0/users/35070000-0000-4000-8000-000000000001/memberOf/$count` | Plain-text group count (`1` on the bundled `old` profile). |
 
 To check the active-user lookup used by the current sync, run this in a second PowerShell window:
 
 ```powershell
 $filter = [uri]::EscapeDataString("accountEnabled eq true and userPrincipalName eq 'max.mustermann@example.com'")
-$url = 'http://127.0.0.1:8765/v1.0/users?$filter=' + $filter
+$url = 'http://localhost/exface/exface/api/azuregraphmock/v1.0/users?$filter=' + $filter
 (Invoke-RestMethod -Uri $url).value | Format-Table displayName, userPrincipalName, accountEnabled
 ```
 
-The query should return exactly one row for Max. Edit the **copied** `fixture.json` in the directory shown by the launcher, not the file under `vendor`. Changes take effect without restarting the mock.
+The query should return exactly one row for Max. Edit the **copied** `fixture.json` in the configured runtime directory, not the file under `vendor`. Changes take effect on the next request.
 
 | Change | Expected result |
 |---|---|
@@ -104,7 +110,7 @@ Restore `profile: "old"`, `accountEnabled: true`, and `graphUnavailable: false` 
 
 ## Optional: Test background synchronization
 
-In the local test installation only, create a connection using `exface\UrlDataConnector\DataConnectors\OData4Connector` with `http://127.0.0.1:8765/v1.0/` as the base URL. If you copy the Graph connection template, remove its `authentication` configuration entirely. Do not use `AzureAppRegistrationAuth`: it targets the real Microsoft token endpoint. Point the data source used by `axenox.Microsoft365Connector.users` and `axenox.Microsoft365Connector.userGroups` at the test connection. Creating a connection by itself does not change the data source.
+In the local test installation only, create a connection using `exface\UrlDataConnector\DataConnectors\OData4Connector` with `http://localhost/exface/exface/api/azuregraphmock/v1.0/` as the base URL (or your equivalent local URL). Update any existing mock connection to that URL. If you copy the Graph connection template, remove its `authentication` configuration entirely. Do not use `AzureAppRegistrationAuth`: it targets the real Microsoft token endpoint. Point the data source used by `axenox.Microsoft365Connector.users` and `axenox.Microsoft365Connector.userGroups` at the test connection.
 
 Run `SyncEntraIdRoles` for **Max only**, with profile `"old"` and the following options:
 
@@ -138,16 +144,17 @@ PowerUI reads the identity from the ID token, not from Graph. The token uses the
 
 | Symptom | What to check |
 |---|---|
-| `127.0.0.1:8765` is unreachable. | Keep the launcher window open. If the port is occupied, check which process is using it. The mock uses a fixed port. |
-| The launcher cannot find PHP or `/jwks` returns `500`. | Check that `php.exe` from WAMP is on `PATH` and `php -m` lists `openssl`. The launcher uses `OPENSSL_CONF` if set, otherwise `extras\ssl\openssl.cnf` under the PHP directory. Check the message in the mock window. |
-| Windows blocks the PowerShell script. | Have it approved under your workstation policy. The batch launcher does not bypass that policy. |
+| The mock returns `404`. | Check route installation, the explicit enable flag, `DEBUG.SHOW_REQUEST_DUMP`, the exact local authority, and the private runtime path. Request dumps must be off both in the initial system configuration and after all Workbench configuration overrides are loaded. The request and server addresses must both be loopback. Requests with forwarding headers are rejected. |
+| `/jwks` returns `500`. | Check the Workbench log, runtime permissions and the OpenSSL configuration of Apache's PHP (not CLI PHP). On WAMP, if `OPENSSL_CONF` is unset, the mock also looks for `extras\ssl\openssl.cnf` in the PHP installation identified by the absolute `extension_dir` in Apache's `php.ini`. |
 | Only the password form appears. | Check that the local `SECURITY.AUTHENTICATORS` list is valid JSON and that PowerUI shows the mock authenticator under **Login Types**. Reload the page and check the Workbench log if needed. |
+| The login dialog shows `Failed to initialize authenticator` for the mock. | Known limitation: PowerUI checks the mock provider while rendering the sign-in button. If the facade is disabled or unavailable (for example, because the runtime path is invalid), the configured mock authenticator shows an error instead of hiding its button. Password sign-in remains available. If you are not using the mock, remove its authenticator entry from the local `SECURITY.AUTHENTICATORS` list. |
 | The mock returns `invalid_request` or `invalid_client`. | For `invalid_request`, compare the exact callback URL. For `invalid_client`, check the mock client ID and the secret from the currently running instance. |
-| The launcher reports an invalid local test secret. | An empty or invalid secret file stops startup. Follow the reset steps below rather than editing the secret by hand. |
 | PowerUI cannot match a user. | Check that the copied fixture uses profile `"old"` and that the active `AZURE_AD_LOCAL_MOCK` mapping uses `max.mustermann@example.com`. |
 
-When finished, remove the test authenticator and the mapping you created. If you changed the Graph data source, restore its original connection without exporting the test configuration as the app model. Stop the mock with **Ctrl+C** and delete its temporary directory, including the key and logs.
+When finished, remove the test authenticator and the mapping you created. Restore the original Graph connection if you changed it; do not export the test connection into the app model. Disable `AZURE_GRAPH_MOCK.ENABLED` and confirm `/jwks` returns `404`. Delete the private runtime directory if you no longer need it.
 
-To reset the secret, stop the mock and delete `%LOCALAPPDATA%\AzureGraphMock\client-secret.txt`. Start the mock again and copy the new **Local test secret** into `client_secret` in the local PowerUI configuration. For routine cleanup, leave the secret file in place so the next launch can reuse it.
+To reset the secret, disable the mock, let active requests finish, and delete `client-secret.txt` and `codes.json` from the runtime directory. Re-enable the facade, open `/jwks`, and update the local authenticator with the new secret.
 
-Run the mock only on loopback with the supplied launcher, which uses PHP's built-in server, one worker, and an empty document root. Keep the temporary directory outside all web roots. Never deploy the mock configuration or commit the generated secret, private key, or runtime logs.
+Never enable the mock in production or on a shared site. A local reverse proxy that rewrites the host and strips forwarding headers can look like a direct request to PHP; do not expose the loopback site through any proxy or tunnel. Do not map the runtime directory into Apache or commit runtime files, credentials or configuration overrides.
+
+From the connector app root, run `phpunit --configuration phpunit.xml.dist --testsuite unit` with the host installation's PHPUnit runner.

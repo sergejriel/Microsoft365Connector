@@ -4,7 +4,10 @@ declare(strict_types=1);
 
 namespace axenox\Microsoft365Connector\AzureGraphMock;
 
+use GuzzleHttp\Psr7\Response;
 use InvalidArgumentException;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
 use RuntimeException;
 
 /**
@@ -12,82 +15,95 @@ use RuntimeException;
  */
 final class MockServer
 {
-    public const HOST = '127.0.0.1:8765';
-    public const BASE_URL = 'http://' . self::HOST . '/';
     public const TENANT = '35070000-0000-4000-8000-000000000010';
     public const CLIENT_ID = '35070000-0000-4000-8000-000000000020';
     private const TOKEN_LIFETIME = 3600;
+    private const MAX_FORM_BYTES = 8192;
 
-    private string $directory;
-    private string $callback;
     private string $clientSecret;
 
     /**
-     * Requires a fixed local callback and a runtime directory outside the webroots.
+     * Uses the approved installation URLs and its private runtime.
      */
-    public function __construct(string $directory, string $callback, string $clientSecret)
-    {
-        $resolved = $directory === '' ? false : realpath($directory);
-        $root = realpath($_SERVER['DOCUMENT_ROOT']);
-        if ($resolved === false || $root === false || !is_dir($resolved) || !is_writable($resolved)) {
-            throw new RuntimeException('Set AZURE_GRAPH_MOCK_DIR to a writable private folder.');
-        }
-        foreach ([$root, dirname(__DIR__, 4)] as $webroot) {
-            if (stripos($resolved . DIRECTORY_SEPARATOR, rtrim($webroot, '\\/') . DIRECTORY_SEPARATOR) === 0) {
-                throw new RuntimeException('AZURE_GRAPH_MOCK_DIR must be outside the webroots.');
-            }
-        }
-        if (!self::isLocalCallback($callback) || strpos($clientSecret, 'mock-') !== 0 || strlen($clientSecret) < 21) {
-            throw new RuntimeException('Set AZURE_GRAPH_MOCK_CALLBACK and a dedicated mock- client secret.');
-        }
-        $this->directory = $resolved;
-        $this->callback = $callback;
-        $this->clientSecret = $clientSecret;
-    }
-
-    /**
-     * Allows only Workbench callback URLs on the local machine.
-     */
-    public static function isLocalCallback(string $url): bool
-    {
-        return preg_match(
-            '#\Ahttps?://(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?(?:/[A-Za-z0-9._~-]+)*/api/oauth2client\z#',
-            $url
-        ) === 1;
+    public function __construct(
+        private MockRuntime $runtime,
+        private string $baseUrl,
+        private string $callback
+    ) {
+        $this->baseUrl = rtrim($baseUrl, '/') . '/';
+        $this->clientSecret = $runtime->getClientSecret();
     }
 
     /**
      * Routes the request by HTTP method and path.
      */
-    public function serve(string $method, string $path, array $query, array $post): void
+    public function serve(ServerRequestInterface $request, string $path): ResponseInterface
     {
+        $method = $request->getMethod();
+        $query = $request->getQueryParams();
         $tenantPath = '/' . self::TENANT;
         $oauthPath = $tenantPath . '/oauth2/v2.0';
-        header('Cache-Control: no-store');
+        if (strlen($request->getUri()->getQuery()) > self::MAX_FORM_BYTES) {
+            return $this->sendJson(['error' => 'invalid_request'], 414);
+        }
         if ($method === 'GET' && $path === $tenantPath . '/v2.0/.well-known/openid-configuration') {
-            $this->sendJson([
+            return $this->sendJson([
                 'issuer' => $this->getIssuer(),
-                'authorization_endpoint' => rtrim(self::BASE_URL, '/') . $oauthPath . '/authorize',
-                'token_endpoint' => rtrim(self::BASE_URL, '/') . $oauthPath . '/token',
-                'jwks_uri' => self::BASE_URL . 'jwks',
+                'authorization_endpoint' => rtrim($this->baseUrl, '/') . $oauthPath . '/authorize',
+                'token_endpoint' => rtrim($this->baseUrl, '/') . $oauthPath . '/token',
+                'jwks_uri' => $this->baseUrl . 'jwks',
             ]);
         } elseif ($method === 'GET' && $path === '/jwks') {
-            $this->sendJson(['keys' => [$this->buildPublicKey($this->getSigningKey())]]);
+            return $this->sendJson(['keys' => [$this->buildPublicKey($this->getSigningKey())]]);
         } elseif ($method === 'GET' && $path === $oauthPath . '/authorize') {
-            $this->authorize($query);
+            return $this->authorize($query);
         } elseif ($method === 'POST' && $path === $oauthPath . '/token') {
-            $this->exchangeCode($post);
+            return $this->serveTokenRequest($request);
         } elseif ($method === 'GET' && strpos($path, '/v1.0/') === 0) {
-            $this->serveGraph($path, $query);
-        } else {
-            $this->sendJson(['error' => 'not_found'], 404);
+            try {
+                return $this->serveGraph($path, $query);
+            } catch (InvalidArgumentException $exception) {
+                return $this->sendJson(['error' => 'invalid_request', 'error_description' => 'Invalid OData query.'], 400);
+            }
         }
+        return $this->sendJson(['error' => 'not_found'], 404);
+    }
+
+    /**
+     * Accepts only bounded URL-encoded token requests.
+     */
+    private function serveTokenRequest(ServerRequestInterface $request): ResponseInterface
+    {
+        $type = strtolower(trim(explode(';', $request->getHeaderLine('Content-Type'), 2)[0]));
+        if ($type !== 'application/x-www-form-urlencoded') {
+            return $this->sendJson(['error' => 'invalid_request'], 415);
+        }
+        $body = $request->getBody();
+        $size = $body->getSize();
+        if (($size !== null && $size > self::MAX_FORM_BYTES)
+            || (int) $request->getHeaderLine('Content-Length') > self::MAX_FORM_BYTES
+        ) {
+            return $this->sendJson(['error' => 'invalid_request'], 413);
+        }
+        $form = '';
+        while (!$body->eof() && strlen($form) <= self::MAX_FORM_BYTES) {
+            $chunk = $body->read(self::MAX_FORM_BYTES + 1 - strlen($form));
+            if ($chunk === '') {
+                break;
+            }
+            $form .= $chunk;
+        }
+        if (strlen($form) > self::MAX_FORM_BYTES) {
+            return $this->sendJson(['error' => 'invalid_request'], 413);
+        }
+        parse_str($form, $post);
+        return $this->exchangeCode($post);
     }
 
     /**
      * Issues a short-lived code and returns the state unchanged.
      */
-    private function authorize(array $query): void
+    private function authorize(array $query): ResponseInterface
     {
         $state = $query['state'] ?? null;
         $nonce = $query['nonce'] ?? null;
@@ -97,67 +113,71 @@ final class MockServer
             || !is_string($state) || $state === '' || strlen($state) > 1024
             || ($nonce !== null && (!is_string($nonce) || strlen($nonce) > 1024))
         ) {
-            $this->sendJson(['error' => 'invalid_request'], 400);
-            return;
+            return $this->sendJson(['error' => 'invalid_request'], 400);
         }
-        $codes = $this->readPendingCodes();
         $code = bin2hex(random_bytes(32));
-        $codes[hash('sha256', $code)] = ['expires' => time() + 120, 'nonce' => $nonce];
-        $this->writeRuntimeFile('codes.json', json_encode(array_slice($codes, -100, null, true), JSON_THROW_ON_ERROR));
-        header('Referrer-Policy: no-referrer');
-        header('Location: ' . $this->callback . '?' . http_build_query(['code' => $code, 'state' => $state]));
+        $this->runtime->withLock(function () use ($code, $nonce): void {
+            $codes = $this->readPendingCodes();
+            $codes[hash('sha256', $code)] = ['expires' => time() + 120, 'nonce' => $nonce];
+            $this->runtime->write('codes.json', json_encode(array_slice($codes, -100, null, true), JSON_THROW_ON_ERROR));
+        });
+        return new Response(302, [
+            'Cache-Control' => 'no-store',
+            'Referrer-Policy' => 'no-referrer',
+            'Location' => $this->callback . '?' . http_build_query(['code' => $code, 'state' => $state]),
+        ]);
     }
 
     /**
      * Removes the code before issuing a token so it cannot be reused.
      */
-    private function exchangeCode(array $post): void
+    private function exchangeCode(array $post): ResponseInterface
     {
         $secret = $post['client_secret'] ?? null;
         if (($post['client_id'] ?? null) !== self::CLIENT_ID
             || !is_string($secret) || !hash_equals($this->clientSecret, $secret)
         ) {
-            $this->sendJson(['error' => 'invalid_client'], 401);
-            return;
+            return $this->sendJson(['error' => 'invalid_client'], 401);
         }
         $code = $post['code'] ?? null;
         if (($post['grant_type'] ?? null) !== 'authorization_code'
             || ($post['redirect_uri'] ?? null) !== $this->callback
             || !is_string($code) || !preg_match('/\A[0-9a-f]{64}\z/', $code)
         ) {
-            $this->sendJson(['error' => 'invalid_grant'], 400);
-            return;
+            return $this->sendJson(['error' => 'invalid_grant'], 400);
         }
-        $codes = $this->readPendingCodes();
         $hash = hash('sha256', $code);
-        if (!isset($codes[$hash])) {
-            $this->sendJson(['error' => 'invalid_grant'], 400);
-            return;
+        $entry = $this->runtime->withLock(function () use ($hash): ?array {
+            $codes = $this->readPendingCodes();
+            if (!isset($codes[$hash])) {
+                return null;
+            }
+            $entry = $codes[$hash];
+            unset($codes[$hash]);
+            $this->runtime->write('codes.json', json_encode($codes, JSON_THROW_ON_ERROR));
+            return $entry;
+        });
+        if ($entry === null) {
+            return $this->sendJson(['error' => 'invalid_grant'], 400);
         }
-        $nonce = $codes[$hash]['nonce'];
-        unset($codes[$hash]);
-        $this->writeRuntimeFile('codes.json', json_encode($codes, JSON_THROW_ON_ERROR));
-        $this->sendJson([
+        return $this->sendJson([
             'access_token' => bin2hex(random_bytes(32)),
             'token_type' => 'Bearer',
             'expires_in' => self::TOKEN_LIFETIME,
-            'id_token' => $this->buildIdToken($this->readFixture(), $nonce),
+            'id_token' => $this->buildIdToken($this->readFixture(), $entry['nonce']),
         ]);
     }
 
     /**
-     * Loads only unexpired codes. A single worker handles all requests.
+     * Loads only unexpired codes. The caller holds the runtime lock.
      *
      * @return array<string,array{expires:int,nonce:?string}>
      */
     private function readPendingCodes(): array
     {
-        $path = $this->directory . '/codes.json';
-        if (!is_file($path)) {
-            return [];
-        }
+        $data = $this->runtime->read('codes.json') ?? '[]';
         $now = time();
-        return array_filter($this->readJsonFile($path), static fn (array $code): bool => $code['expires'] > $now);
+        return array_filter(json_decode($data, true, 512, JSON_THROW_ON_ERROR), static fn (array $code): bool => $code['expires'] > $now);
     }
 
     /**
@@ -171,8 +191,11 @@ final class MockServer
      */
     private function readFixture(): array
     {
-        $path = $this->directory . '/fixture.json';
-        $fixture = $this->readJsonFile(is_file($path) ? $path : __DIR__ . '/fixture.json');
+        $data = $this->runtime->read('fixture.json');
+        if ($data === null) {
+            throw new RuntimeException('Mock fixture is missing.');
+        }
+        $fixture = json_decode($data, true, 512, JSON_THROW_ON_ERROR);
         $profile = $fixture['profile'] ?? '';
         if (!is_string($profile) || !isset($fixture['profiles'][$profile])
             || !is_bool($fixture['accountEnabled'] ?? null) || !is_bool($fixture['graphUnavailable'] ?? null)
@@ -236,22 +259,53 @@ final class MockServer
      */
     private function getSigningKey(): \OpenSSLAsymmetricKey
     {
-        $path = $this->directory . '/signing.pem';
-        if (is_file($path)) {
-            $pem = file_get_contents($path);
-            $key = $pem === false ? false : openssl_pkey_get_private($pem);
-            if ($key === false) {
-                throw new RuntimeException('Could not read the mock signing key.');
+        return $this->runtime->withLock(function (): \OpenSSLAsymmetricKey {
+            $pem = $this->runtime->read('signing.pem');
+            if ($pem !== null) {
+                $key = openssl_pkey_get_private($pem);
+                if ($key === false) {
+                    throw new RuntimeException('Could not read the mock signing key.');
+                }
+                return $key;
             }
+            $options = ['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048];
+            if (DIRECTORY_SEPARATOR === '\\' && !getenv('OPENSSL_CONF')) {
+                $bundledConfig = $this->findWindowsOpenSslConfig();
+                if ($bundledConfig !== null) {
+                    $options['config'] = $bundledConfig;
+                }
+            }
+            $key = openssl_pkey_new($options);
+            if ($key === false || !openssl_pkey_export($key, $pem, null, $options)) {
+                throw new RuntimeException('Could not generate the mock signing key. Check the web server OpenSSL configuration.');
+            }
+            $this->runtime->write('signing.pem', $pem);
             return $key;
+        });
+    }
+
+    /**
+     * Finds the bundled configuration for PHP running directly or as an Apache module.
+     */
+    private function findWindowsOpenSslConfig(): ?string
+    {
+        $roots = [PHP_BINARY === '' ? '' : dirname(PHP_BINARY)];
+        // Under mod_php, PHP_BINARY can point to Apache rather than the PHP installation.
+        $extensionDir = ini_get('extension_dir');
+        if ($extensionDir !== false && preg_match('~\A[A-Za-z]:[\\\\/]~', $extensionDir)) {
+            $roots[] = dirname(rtrim($extensionDir, '\\/'));
         }
-        $options = ['private_key_type' => OPENSSL_KEYTYPE_RSA, 'private_key_bits' => 2048];
-        $key = openssl_pkey_new($options);
-        if ($key === false || !openssl_pkey_export($key, $pem, null, $options)) {
-            throw new RuntimeException('Could not generate the mock signing key. Check OPENSSL_CONF.');
+
+        foreach ($roots as $root) {
+            if ($root === '') {
+                continue;
+            }
+            $config = $root . '\\extras\\ssl\\openssl.cnf';
+            if (is_file($config) && is_readable($config)) {
+                return $config;
+            }
         }
-        $this->writeRuntimeFile('signing.pem', $pem);
-        return $key;
+        return null;
     }
 
     /**
@@ -278,19 +332,21 @@ final class MockServer
     /**
      * Returns users or groups and reports a simulated outage separately from an empty result.
      */
-    private function serveGraph(string $path, array $query): void
+    private function serveGraph(string $path, array $query): ResponseInterface
     {
         $fixture = $this->readFixture();
         $filter = $query['$filter'] ?? null;
-        $this->writeRuntimeFile('graph.ndjson', json_encode([
+        if ($filter !== null && (!is_string($filter) || strlen($filter) > 4096)) {
+            throw new InvalidArgumentException('Invalid OData filter.');
+        }
+        $this->runtime->appendGraphLog(json_encode([
             'path' => $path,
             'filter' => $filter,
-            'queryOptions' => array_keys($query),
-        ], JSON_THROW_ON_ERROR) . PHP_EOL, FILE_APPEND);
+            'queryOptions' => array_values(array_intersect(['$filter', '$count', '$skip', '$top', '$select'], array_keys($query))),
+        ], JSON_THROW_ON_ERROR | JSON_INVALID_UTF8_SUBSTITUTE) . PHP_EOL);
 
         if ($fixture['graphUnavailable']) {
-            $this->sendJson(['error' => ['code' => 'ServiceUnavailable', 'message' => 'Simulated Graph outage.']], 503);
-            return;
+            return $this->sendJson(['error' => ['code' => 'ServiceUnavailable', 'message' => 'Simulated Graph outage.']], 503);
         }
         if (preg_match('~\A/v1\.0/users(?:/(\$count))?/?\z~', $path, $users)) {
             $rows = [
@@ -306,25 +362,18 @@ final class MockServer
             } elseif (strcasecmp($groups[1], $fixture['otherUser']['id']) === 0) {
                 $rows = [];
             } else {
-                $this->sendJson(['error' => 'user_not_found'], 404);
-                return;
+                return $this->sendJson(['error' => 'user_not_found'], 404);
             }
         } else {
-            $this->sendJson(['error' => 'not_found'], 404);
-            return;
+            return $this->sendJson(['error' => 'not_found'], 404);
         }
 
         if ($filter !== null) {
-            if (!is_string($filter)) {
-                throw new InvalidArgumentException('OData filter must be a string.');
-            }
             $rows = array_values(array_filter($rows, ODataFilter::compile($filter)));
         }
         $count = count($rows);
         if (isset($users[1]) || isset($groups[2])) {
-            header('Content-Type: text/plain');
-            echo $count;
-            return;
+            return new Response(200, ['Cache-Control' => 'no-store', 'Content-Type' => 'text/plain'], (string) $count);
         }
         $skip = $this->readPageOption($query, '$skip', 0);
         $top = $this->readPageOption($query, '$top', $count);
@@ -332,7 +381,7 @@ final class MockServer
         if (($query['$count'] ?? null) === 'true') {
             $result['@odata.count'] = $count;
         }
-        $this->sendJson($result);
+        return $this->sendJson($result);
     }
 
     /**
@@ -351,35 +400,11 @@ final class MockServer
     }
 
     /**
-     * Reads JSON and reports unreadable files or invalid test data.
-     *
-     * @return array<string,mixed>
-     */
-    private function readJsonFile(string $path): array
-    {
-        $data = file_get_contents($path);
-        if ($data === false) {
-            throw new RuntimeException('Could not read mock data: ' . basename($path));
-        }
-        return json_decode($data, true, 512, JSON_THROW_ON_ERROR);
-    }
-
-    /**
-     * Writes private runtime data and rejects incomplete writes.
-     */
-    private function writeRuntimeFile(string $name, string $contents, int $flags = 0): void
-    {
-        if (file_put_contents($this->directory . '/' . $name, $contents, LOCK_EX | $flags) !== strlen($contents)) {
-            throw new RuntimeException('Could not write mock runtime data: ' . $name);
-        }
-    }
-
-    /**
      * Provides the same issuer for the discovery document and ID token.
      */
     private function getIssuer(): string
     {
-        return self::BASE_URL . self::TENANT . '/v2.0';
+        return $this->baseUrl . self::TENANT . '/v2.0';
     }
 
     /**
@@ -393,10 +418,12 @@ final class MockServer
     /**
      * Sends a JSON response with the given HTTP status.
      */
-    private function sendJson(array $body, int $status = 200): void
+    private function sendJson(array $body, int $status = 200): ResponseInterface
     {
-        http_response_code($status);
-        header('Content-Type: application/json');
-        echo json_encode($body, JSON_THROW_ON_ERROR);
+        return new Response(
+            $status,
+            ['Cache-Control' => 'no-store', 'Content-Type' => 'application/json'],
+            json_encode($body, JSON_THROW_ON_ERROR)
+        );
     }
 }

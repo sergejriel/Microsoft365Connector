@@ -6,6 +6,7 @@ namespace axenox\Microsoft365Connector\AzureGraphMock;
 
 use axenox\Microsoft365Connector\CommonLogic\Security\Authenticators\MicrosoftOAuth2Authenticator;
 use exface\Core\Exceptions\Security\AuthenticationRuntimeError;
+use GuzzleHttp\Client;
 use League\OAuth2\Client\Provider\AbstractProvider;
 
 /**
@@ -34,15 +35,24 @@ final class LocalMicrosoftOAuth2Authenticator extends MicrosoftOAuth2Authenticat
      */
     protected function getOAuthProvider(): AbstractProvider
     {
-        if (!MockServer::isLocalCallback($this->getRedirectUri())
+        $workbench = $this->getWorkbench();
+        $siteUrl = $workbench->getUrl();
+        if ($this->getRedirectUri() !== $siteUrl . MockAccess::CALLBACK_ROUTE
             || $this->getTenant() !== MockServer::TENANT
             || $this->getClientId() !== MockServer::CLIENT_ID
-            || strpos((string) $this->getClientSecret(), 'mock-') !== 0
+            || ($runtime = MockAccess::getRuntime($workbench, $siteUrl, $_SERVER)) === null
+            || !hash_equals($runtime->getClientSecret(), (string) $this->getClientSecret())
         ) {
             throw new AuthenticationRuntimeError($this, 'Configure the mock authenticator on a local test installation only.');
         }
         $provider = parent::getOAuthProvider();
-        $provider->urlLogin = MockServer::BASE_URL;
+        $provider->urlLogin = $siteUrl . MockAccess::ROUTE . '/';
+        $provider->setHttpClient(new Client([
+            'proxy' => '',
+            'allow_redirects' => false,
+            'connect_timeout' => 3,
+            'timeout' => 10,
+        ]));
         return $provider;
     }
 }
