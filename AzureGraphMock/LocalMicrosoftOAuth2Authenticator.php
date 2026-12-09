@@ -23,6 +23,8 @@ use League\OAuth2\Client\Provider\AbstractProvider;
  * }
  * 
  * ```
+ * 
+ * Read more about the mock setup in [ManualTest_profiles.md](../Docs/developer_docs/AzureGraphMock/ManualTest_profiles.md).
  */
 final class LocalMicrosoftOAuth2Authenticator extends MicrosoftOAuth2Authenticator
 {
