@@ -142,6 +142,18 @@ class MicrosoftOAuth2Authenticator extends OAuth2Authenticator
      * can be used to find the user in Microsoft Graph (`users.id`). Without a fixed tenant (e.g.
      * `common` or `organizations`), a guest user may get the id of his home tenant instead.
      * 
+     * `common`, `organizations` and `consumers` are the multi-tenant placeholders defined by
+     * Microsoft. Any other value binds the login to one tenant. An empty value falls back to `common`.
+     * 
+     * Example with `tenant: common` and a Graph connection to tenant A: Bob from tenant B is a guest
+     * in tenant A. Microsoft signs him in at his home tenant B, so the token contains `oid = 111`.
+     * The Graph of tenant A knows his guest object with `id = 222`. Login and `SyncEntraIdRoles`
+     * would overwrite each other's id. With a fixed tenant A, Bob is signed in at tenant A and both
+     * sides use `222`. This is why `SyncEntraIdRoles` uses and writes the id only if this method
+     * returns TRUE.
+     * 
+     * @see \axenox\Microsoft365Connector\Actions\SyncEntraIdRoles
+     * 
      * @return bool
      */
     public function hasFixedTenant() : bool
@@ -151,6 +163,20 @@ class MicrosoftOAuth2Authenticator extends OAuth2Authenticator
             return false;
         }
         return ! in_array(strtolower($tenant), ['common', 'organizations', 'consumers'], true);
+    }
+    
+    /**
+     * Returns TRUE if the username is taken from a custom field of the resource owner (`username_resource_owner_field`).
+     * 
+     * In this case the login does not use the `userPrincipalName`. Background processes like the
+     * `SyncEntraIdRoles` action must not replace the Authenticator username with the UPN then.
+     * 
+     * @return bool
+     */
+    public function hasUsernameResourceOwnerField() : bool
+    {
+        $field = $this->getUsernameResourceOwnerField();
+        return $field !== null && $field !== '';
     }
     
     /**

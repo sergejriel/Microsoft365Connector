@@ -16,12 +16,17 @@ use exface\Core\Factories\DataSheetFactory;
 use exface\Core\Factories\ResultFactory;
 use exface\Core\Factories\UserFactory;
 use exface\Core\Interfaces\DataSources\DataTransactionInterface;
+use exface\Core\Interfaces\Debug\LogBookInterface;
 use exface\Core\Interfaces\Tasks\ResultInterface;
 use exface\Core\Interfaces\Tasks\TaskInterface;
 
 /**
  * It synchronizes the Azure EntraID roles and the mail of given users with the PowerUI.
  * If the user is not found or has the flag "accountEnabled" set to false in Azure, the action can either disable the user in PowerUI or just skip disabling.
+ * 
+ * Like a login, the action also keeps the USER_AUTHENTICATOR entry up to date if the authenticator has a fixed tenant:
+ * it saves the Azure user id for users found by their Authenticator username and updates the Authenticator
+ * username of users found by their Azure user id.
  *
  * For detailed documentation please visit the [SyncEntraIdRoles documentation](https://github.com/axenox/Microsoft365Connector/blob/1.x-dev/Docs/SyncEntraIdRoles_documentation.md).
  * 
@@ -33,6 +38,11 @@ class SyncEntraIdRoles extends AbstractAction
     private bool $disabledAzureAuthenticatedUsers = false;
     private bool $useUserMailAsFallback = false;
     private bool $syncUserMail = false;
+    
+    // How a user was found in Azure. This decides, what may be written back to the USER_AUTHENTICATOR entry.
+    private const FOUND_BY_ID = 'id';
+    private const FOUND_BY_UPN = 'userPrincipalName';
+    private const FOUND_BY_MAIL = 'mail';
 
     /**
      * @inheritDoc
@@ -60,6 +70,7 @@ class SyncEntraIdRoles extends AbstractAction
         $usersSynced = 0;
         $userMailSynced = 0;
         $userMailSyncSkipped = 0;
+        $userAuthDataUpdated = 0;
         
         $usersDisabledOrSkippedDisabling = 0;
         
@@ -78,8 +89,9 @@ class SyncEntraIdRoles extends AbstractAction
         $logbook = $this->getLogBook($task);
         if ($useAzureUserId) {
             $logbook->addLine('Users with a saved Azure user id are searched by this id only. Users without it are searched as described below.');
+            $logbook->addLine('Like a login, the sync saves the Azure user id for users found by their Authenticator username and updates the Authenticator username for users found by their Azure user id.');
         } else {
-            $logbook->addLine('The authenticator has no fixed tenant, so saved Azure user ids are ignored.');
+            $logbook->addLine('The authenticator has no fixed tenant, so saved Azure user ids are ignored and the Authenticator data (Azure user id, Authenticator username) is not updated.');
         }
         $logbook->addLine('Using Azure Authenticator to search for each user by their Authenticator username.' 
             . ($useUserMailAsFallback ? ' If the username is missing or not found, using their in PowerUI saved email address as fallback.' : '') 
@@ -156,17 +168,23 @@ class SyncEntraIdRoles extends AbstractAction
             // First, we need to find the user in Azure Graph.
             // With a saved Azure user id, we search by this id ONLY. A user found by name or mail
             // could be a different person, who got the old name later.
+            // Remember, how the user was found - this decides later, what may be written back to the
+            // USER_AUTHENTICATOR entry.
+            $foundBy = null;
             if ($savedAzureUserId !== null) {
                 $this->readActiveAzureUserDataByFilterCondition($azureUserSheet, 'id', $savedAzureUserId, false);
+                $foundBy = self::FOUND_BY_ID;
             } elseif (! empty($userAzureAuthUsername)) {
                 // Otherwise, we search by the Authenticator Username (userPrincipalName).
                 $this->readActiveAzureUserDataByFilterCondition($azureUserSheet,'userPrincipalName', $userAzureAuthUsername, false);
+                $foundBy = self::FOUND_BY_UPN;
             }
             
             // If nothing is found, we try again with the user email (if $useUserMailAsFallback set to true).
             if ($savedAzureUserId === null && $useUserMailAsFallback && ($azureUserSheet->countRows() <= 0) && !empty($userMails)) {
                 // Trying again with the mail:
                 $this->readActiveAzureUserDataByFilterCondition($azureUserSheet,'mail', $userMails, true);
+                $foundBy = self::FOUND_BY_MAIL;
 
                 // This case may happen, if one person has multiple accounts with the same email address AND the userPrincipalNames are wrong (maybe got changed in Azure).
                 // In this case, we cannot be sure which one is the right one, so we skip syncing to avoid mistakes.
@@ -200,6 +218,23 @@ class SyncEntraIdRoles extends AbstractAction
                 continue;
             } else {
                 $logbook->continueLine(' ' . $azureUserId . ' |');
+            }
+            
+            // Keep the USER_AUTHENTICATOR entry up to date - the same way a login would do it. This is only
+            // possible with a fixed tenant, because otherwise the Graph id may differ from the `oid` of the login.
+            // Problems here are logged, but never stop syncing roles for this user.
+            if ($useAzureUserId) {
+                $userAuthDataWasUpdated = $this->syncUserAuthenticatorData(
+                    $authenticator,
+                    $userAuthRow,
+                    $foundBy,
+                    $azureUserId,
+                    $azureUserSheet->getCellValue('userPrincipalName', 0),
+                    $logbook
+                );
+                if ($userAuthDataWasUpdated) {
+                    $userAuthDataUpdated++;
+                }
             }
             
             // If the sync_user_mail (uxon property here) and the sync_mail_flag (attribute oh the exface.Core.USER_AUTHENTICATOR) is enabled,
@@ -246,6 +281,10 @@ class SyncEntraIdRoles extends AbstractAction
         $logbook->addLine('Synchronized roles for `' . $usersSynced . ' / ' . $usersCount . '` users.');
         $resultSummary = 'Synchronized roles for ' . $usersSynced . ' / ' . $usersCount . ' users. ';
         
+        if ($userAuthDataUpdated > 0) {
+            $logbook->addLine('Updated the Authenticator data (Azure user id or Authenticator username) for `' . $userAuthDataUpdated . '` users.');
+            $resultSummary .= 'Updated the Authenticator data for ' . $userAuthDataUpdated . ' users. ';
+        }
         if ($userMailSynced > 0) {
             $logbook->addLine('Synchronized mails for `' . $userMailSynced . '` users.');
             $resultSummary .= 'Synchronized mails for ' . $userMailSynced . ' users. ';
@@ -267,6 +306,9 @@ class SyncEntraIdRoles extends AbstractAction
      * A user can have more than one entry for the same authenticator - e.g. for two different
      * Azure accounts. The most recently used entry always wins - even if other entries have a
      * (different) Azure user id. This is the account, the user actually logs in with.
+     * 
+     * The rows include the UID and all system columns (e.g. `MODIFIED_ON`), so they can be
+     * updated later without problems with the `TimeStampingBehavior`.
      *
      * @param string[] $userUids
      * @return array<string, array<string, mixed>>
@@ -274,6 +316,7 @@ class SyncEntraIdRoles extends AbstractAction
     private function getUserAuthenticatorDataByUserUid(array $userUids) : array
     {
         $userAuthSheet = DataSheetFactory::createFromObjectIdOrAlias($this->getWorkbench(), 'exface.Core.USER_AUTHENTICATOR');
+        $userAuthSheet->getColumns()->addFromSystemAttributes();
         $userAuthSheet->getColumns()->addFromExpression('USER');
         $userAuthSheet->getColumns()->addFromExpression('AUTHENTICATOR_USERNAME');
         $userAuthSheet->getColumns()->addFromExpression('AUTHENTICATOR_USER_ID');
@@ -292,6 +335,195 @@ class SyncEntraIdRoles extends AbstractAction
             }
         }
         return $userAuthByUserUid;
+    }
+    
+    /**
+     * Updates the USER_AUTHENTICATOR entry of a synced user the same way a login would do it.
+     * 
+     * What is written depends on how the user was found in Azure:
+     * 
+     * - **by Azure user id**: the Authenticator username is replaced by the current `userPrincipalName`
+     * if it differs (ignoring case). This is skipped for guests (UPN contains `#EXT#`) and if the
+     * authenticator uses a custom `username_resource_owner_field`, because the login would not use
+     * the UPN as username in these cases.
+     * - **by Authenticator username (UPN)**: the Azure user id is saved. The username stays as it is,
+     * because it was just used to find the user. Saving is skipped if the id already belongs to another
+     * entry of this authenticator (of this or any other user). Other entries of the user with a different
+     * id do not matter - one user may be linked to multiple Azure accounts.
+     * - **by mail**: nothing is written - the login never matches users by mail.
+     * 
+     * Uniqueness rules of USER_AUTHENTICATOR (unique DB keys + `PreventDuplicatesBehavior`s):
+     * - entries without id: `AUTHENTICATOR` + `AUTHENTICATOR_USERNAME`
+     * - entries with id: `AUTHENTICATOR` + `AUTHENTICATOR_USER_ID`
+     * 
+     * The behaviors move an existing entry to another user only when creating new entries. The sync
+     * only updates existing entries, so a duplicate would make the update fail. That is why the sync
+     * checks for duplicates itself and skips them instead of moving entries between users. For the same
+     * reason an entry without an Azure user id is never renamed alone.
+     * 
+     * Must only be called if the authenticator has a fixed tenant - otherwise the id in Graph may differ
+     * from the `oid` saved by the login.
+     * 
+     * Errors are logged and never thrown, so the roles of the user are synced in any case.
+     * 
+     * Every written change, skipped write or error is added to the current line of the logbook.
+     * 
+     * @param MicrosoftOAuth2Authenticator $authenticator
+     * @param array<string, mixed> $userAuthRow the most recently used entry of the user
+     * @param string|null $foundBy one of the FOUND_BY_xxx constants
+     * @param string $azureUserId
+     * @param string|null $azureUserPrincipalName
+     * @param LogBookInterface $logbook
+     * @return bool TRUE if the USER_AUTHENTICATOR entry was updated
+     */
+    private function syncUserAuthenticatorData(
+        MicrosoftOAuth2Authenticator $authenticator,
+        array $userAuthRow,
+        ?string $foundBy,
+        string $azureUserId,
+        ?string $azureUserPrincipalName,
+        LogBookInterface $logbook
+    ) : bool
+    {
+        $azureUserId = $this->normalizeAzureUserId($azureUserId);
+        $currentUsername = $userAuthRow['AUTHENTICATOR_USERNAME'];
+        
+        try {
+            switch ($foundBy) {
+                // Found by the saved Azure user id - keep the Authenticator username up to date
+                case self::FOUND_BY_ID:
+                    if ($azureUserPrincipalName === null || $azureUserPrincipalName === '') {
+                        return false;
+                    }
+                    // Guests get UPNs like `john_example.com#EXT#@tenant.onmicrosoft.com`. The login uses
+                    // other values for them, so we must not replace the username here.
+                    if (mb_stripos($azureUserPrincipalName, '#EXT#') !== false) {
+                        return false;
+                    }
+                    // The login takes the username from a custom field - not from the UPN.
+                    if ($authenticator->hasUsernameResourceOwnerField()) {
+                        return false;
+                    }
+                    // Nothing to do if the name did not change (Azure ignores the case of UPNs too)
+                    if ($currentUsername !== null && mb_strtolower($currentUsername) === mb_strtolower($azureUserPrincipalName)) {
+                        return false;
+                    }
+                    // Update the Authenticator username to the current UPN. This is the same as a login would do it.
+                    $this->updateUserAuthRow($userAuthRow, 'AUTHENTICATOR_USERNAME', $azureUserPrincipalName);
+                    $this->logAuthenticatorUsernameChange($azureUserId, $currentUsername, $azureUserPrincipalName);
+                    $logbook->continueLine(' username updated,');
+                    return true;
+                    
+                // Found by the Authenticator username - save the Azure user id
+                case self::FOUND_BY_UPN:
+                    // The id must be unique per authenticator - across all users. If another entry (of this
+                    // or any other user) already has it, saving would violate the unique key. This can only
+                    // happen after manual changes, so we do not move entries between users here - just skip.
+                    if ($this->isAzureUserIdUsedByAnotherUserAuthRow($azureUserId, $userAuthRow['UID'])) {
+                        $logbook->continueLine(' **id not saved: id used by another entry**,');
+                        return false;
+                    }
+                    $this->updateUserAuthRow($userAuthRow, 'AUTHENTICATOR_USER_ID', $azureUserId);
+                    $logbook->continueLine(' id saved,');
+                    return true;
+                    
+                // Found by mail or not at all - the login never matches users by mail, so we do not write anything
+                default:
+                    $logbook->continueLine(' id not saved: found by mail,');
+                    return false;
+            }
+        } catch (\Throwable $e) {
+            // E.g. a unique key violation of USER_AUTHENTICATOR caused by a concurrent change. Log the
+            // error and continue syncing the roles of this user.
+            $this->getWorkbench()->getLogger()->logException($e);
+            $logbook->continueLine(' **updating Authenticator data failed: ' . $e->getMessage() . '**,');
+            return false;
+        }
+    }
+    
+    /**
+     * Returns TRUE if the given Azure user id is saved in a USER_AUTHENTICATOR entry of this authenticator other than the given one.
+     * 
+     * All users are checked here - not only the synced ones.
+     * 
+     * @param string $azureUserId
+     * @param string $userAuthUid
+     * @return bool
+     */
+    private function isAzureUserIdUsedByAnotherUserAuthRow(string $azureUserId, string $userAuthUid) : bool
+    {
+        $checkSheet = DataSheetFactory::createFromObjectIdOrAlias($this->getWorkbench(), 'exface.Core.USER_AUTHENTICATOR');
+        $checkSheet->getColumns()->addFromUidAttribute();
+        $checkSheet->getFilters()->addConditionFromString('AUTHENTICATOR', $this->getAuthenticatorId(), ComparatorDataType::EQUALS);
+        $checkSheet->getFilters()->addConditionFromString('AUTHENTICATOR_USER_ID', $azureUserId, ComparatorDataType::EQUALS);
+        $checkSheet->dataRead();
+        
+        foreach ($checkSheet->getUidColumn()->getValues() as $uid) {
+            if ($uid !== $userAuthUid) {
+                return true;
+            }
+        }
+        return false;
+    }
+    
+    /**
+     * Updates a single column of the given USER_AUTHENTICATOR entry by its UID.
+     * 
+     * The update sheet only contains the UID, the system columns (needed by the `TimeStampingBehavior`)
+     * and the changed column, so no other data of the entry is touched.
+     * 
+     * @param array<string, mixed> $userAuthRow
+     * @param string $columnName
+     * @param string $value
+     * @return void
+     */
+    private function updateUserAuthRow(array $userAuthRow, string $columnName, string $value) : void
+    {
+        $updateSheet = DataSheetFactory::createFromObjectIdOrAlias($this->getWorkbench(), 'exface.Core.USER_AUTHENTICATOR');
+        $updateSheet->getColumns()->addFromSystemAttributes();
+        $updateRow = [];
+        foreach ($updateSheet->getColumns()->getAll() as $col) {
+            $updateRow[$col->getName()] = $userAuthRow[$col->getName()] ?? null;
+        }
+        $updateRow[$columnName] = $value;
+        $updateSheet->addRow($updateRow);
+        $updateSheet->dataUpdate(false);
+    }
+    
+    /**
+     * Writes a log entry if the Authenticator username of an entry was changed - the same way the login does it.
+     * 
+     * @see \exface\Core\CommonLogic\Security\Authenticators\AbstractAuthenticator::logAuthenticatorUsernameChange()
+     * 
+     * @param string $azureUserId
+     * @param string|null $oldUsername
+     * @param string $newUsername
+     * @return void
+     */
+    private function logAuthenticatorUsernameChange(string $azureUserId, ?string $oldUsername, string $newUsername) : void
+    {
+        $this->getWorkbench()->getLogger()->info(
+            'Action "' . $this->getAliasWithNamespace() . '" renamed the mapping of external user id "' . $azureUserId . '" for authenticator "' . $this->getAuthenticatorId() . '" from "' . $oldUsername . '" to "' . $newUsername . '".',
+            [
+                'authenticator' => $this->getAuthenticatorId(),
+                'authenticator_user_id' => $azureUserId,
+                'old_authenticator_username' => $oldUsername,
+                'new_authenticator_username' => $newUsername
+            ]
+        );
+    }
+    
+    /**
+     * Returns the Azure user id in the same normalized form, the login saves it (trimmed, lower case).
+     * 
+     * @see \exface\Core\CommonLogic\Security\Authenticators\AbstractAuthenticator::normalizeAuthenticatorUserId()
+     * 
+     * @param string $azureUserId
+     * @return string
+     */
+    private function normalizeAzureUserId(string $azureUserId) : string
+    {
+        return mb_strtolower(trim($azureUserId));
     }
 
     /**
