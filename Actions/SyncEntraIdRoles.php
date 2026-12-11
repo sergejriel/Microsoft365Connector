@@ -516,14 +516,14 @@ class SyncEntraIdRoles extends AbstractAction
     /**
      * Returns the Azure user id in the same normalized form, the login saves it (trimmed, lower case).
      * 
-     * @see \exface\Core\CommonLogic\Security\Authenticators\AbstractAuthenticator::normalizeAuthenticatorUserId()
+     * @see MicrosoftOAuth2Authenticator::normalizeEntraIdUserId()
      * 
      * @param string $azureUserId
      * @return string
      */
     private function normalizeAzureUserId(string $azureUserId) : string
     {
-        return mb_strtolower(trim($azureUserId));
+        return MicrosoftOAuth2Authenticator::normalizeEntraIdUserId($azureUserId) ?? '';
     }
 
     /**

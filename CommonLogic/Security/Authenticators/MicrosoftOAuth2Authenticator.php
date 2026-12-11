@@ -180,6 +180,40 @@ class MicrosoftOAuth2Authenticator extends OAuth2Authenticator
     }
     
     /**
+     * Returns the `oid` of the user in lower case.
+     * 
+     * See `normalizeEntraIdUserId()` for the reason.
+     * 
+     * {@inheritdoc}
+     * @see OAuth2Authenticator::getAuthenticatorUserId()
+     */
+    protected function getAuthenticatorUserId(AccessTokenInterface $oauthToken) : ?string
+    {
+        return static::normalizeEntraIdUserId(parent::getAuthenticatorUserId($oauthToken));
+    }
+    
+    /**
+     * Returns the id of a Microsoft Entra ID user (`oid` claim or Graph `users.id`) trimmed and in lower case.
+     * 
+     * These ids are GUIDs, so their case does not matter: `A3F…` and `a3f…` are the same user. But
+     * database filters and unique keys might be case-sensitive, so the login and background processes
+     * like `SyncEntraIdRoles` must save and search the id in the same case. Empty values become NULL.
+     * 
+     * @see \axenox\Microsoft365Connector\Actions\SyncEntraIdRoles
+     * 
+     * @param string|null $entraIdUserId
+     * @return string|NULL
+     */
+    public static function normalizeEntraIdUserId(?string $entraIdUserId) : ?string
+    {
+        if ($entraIdUserId === null) {
+            return null;
+        }
+        $entraIdUserId = mb_strtolower(trim($entraIdUserId));
+        return $entraIdUserId === '' ? null : $entraIdUserId;
+    }
+    
+    /**
      *
      * {@inheritdoc}
      * @see OAuth2Authenticator::getNameDefault()
